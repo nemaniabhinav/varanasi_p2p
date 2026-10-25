@@ -1,4 +1,4 @@
-// Shared types for SignBridge Omni
+// Shared types for VARANASI — AI Accessibility & Dual-Hand Vision Platform
 
 export type PageElementType =
   | 'heading'
@@ -91,10 +91,49 @@ export type GestureType =
   | 'two_finger'
   | 'none';
 
+export type TwoHandCommandId =
+  | 'both_palms_open'
+  | 'both_fists_closed'
+  | 'left_pinch'
+  | 'right_pinch'
+  | 'hands_moving_apart'
+  | 'hands_moving_together'
+  | 'left_point'
+  | 'right_point'
+  | 'left_thumbs_up'
+  | 'right_thumbs_up'
+  | 'none';
+
 export interface HandLandmark {
   x: number;
   y: number;
   z: number;
+}
+
+export interface SingleHandState {
+  detected: boolean;
+  handedness: 'Left' | 'Right';
+  landmarks: HandLandmark[];
+  gesture: GestureType;
+  confidence: number;
+  isPinching: boolean;
+  pinchDistance: number;
+  cursorX?: number;
+  cursorY?: number;
+}
+
+export interface DualHandDetectionResult {
+  leftHand: SingleHandState;
+  rightHand: SingleHandState;
+  handsCount: number;
+  activeCommand: TwoHandCommandId;
+  commandName: string;
+  commandDescription: string;
+  commandConfidence: number;
+  handDistance?: number;
+  handDistanceDelta?: number;
+  fps: number;
+  timestamp: number;
 }
 
 export interface GestureDetectionResult {
@@ -106,6 +145,25 @@ export interface GestureDetectionResult {
   cursorY?: number;
   isPinching?: boolean;
   pinchDistance?: number;
+}
+
+export interface GestureCommandConfig {
+  id: TwoHandCommandId;
+  name: string;
+  description: string;
+  enabled: boolean;
+  category: 'two_hand' | 'left_hand' | 'right_hand';
+  cooldownMs: number;
+}
+
+export interface CommandEventLog {
+  id: string;
+  timestamp: number;
+  commandId: TwoHandCommandId;
+  commandName: string;
+  actionTriggered: string;
+  accepted: boolean;
+  confidence: number;
 }
 
 export interface PrivacyDecision {

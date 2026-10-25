@@ -1,9 +1,15 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { HandLandmark, GestureDetectionResult } from '../../types';
+import {
+  HandLandmark,
+  SingleHandState,
+  DualHandDetectionResult,
+  TwoHandCommandId
+} from '../../types';
 import { gestureClassifier } from '../gestures/gestureClassifier';
+import { dualHandCommandEngine } from '../gestures/dualHandCommandEngine';
 import { airTouchCursor } from '../cursor/airTouchCursor';
 
-export type TrackingListener = (result: GestureDetectionResult) => void;
+export type DualTrackingListener = (result: DualHandDetectionResult) => void;
 
 class HandTrackerService {
   private videoElement: HTMLVideoElement | null = null;
@@ -12,20 +18,43 @@ class HandTrackerService {
   private handLandmarker: HandLandmarker | null = null;
   private isRunning: boolean = false;
   private animationFrameId: number | null = null;
-  private listeners: TrackingListener[] = [];
+  private listeners: DualTrackingListener[] = [];
   private lastVideoTime: number = -1;
   private isModelLoading: boolean = false;
-  private simulatedLandmarks: HandLandmark[] | null = null;
 
-  public subscribe(listener: TrackingListener): () => void {
+  // Real FPS calculation
+  private lastFrameTimestamp: number = performance.now();
+  private frameDeltas: number[] = [];
+  private currentFps: number = 0;
+
+  // Visual options
+  private isSkeletonOnly: boolean = false;
+
+  // Synthetic test landmarks for dual hands
+  private simulatedLeft: HandLandmark[] | null = null;
+  private simulatedRight: HandLandmark[] | null = null;
+
+  public subscribe(listener: DualTrackingListener): () => void {
     this.listeners.push(listener);
     return () => {
       this.listeners = this.listeners.filter(l => l !== listener);
     };
   }
 
+  public setSkeletonOnly(skeletonOnly: boolean) {
+    this.isSkeletonOnly = skeletonOnly;
+  }
+
+  public getSkeletonOnly(): boolean {
+    return this.isSkeletonOnly;
+  }
+
+  public getCurrentFps(): number {
+    return this.currentFps;
+  }
+
   /**
-   * Initializes MediaPipe HandLandmarker.
+   * Initializes MediaPipe HandLandmarker configured for up to 2 hands.
    */
   private async initModel(): Promise<boolean> {
     if (this.handLandmarker) return true;
@@ -37,6 +66,7 @@ class HandTrackerService {
         'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm'
       );
 
+      // Attempt GPU delegate first, then CPU fallback
       try {
         this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
           baseOptions: {
@@ -45,7 +75,7 @@ class HandTrackerService {
             delegate: 'GPU'
           },
           runningMode: 'VIDEO',
-          numHands: 1
+          numHands: 2
         });
       } catch {
         this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
@@ -55,21 +85,21 @@ class HandTrackerService {
             delegate: 'CPU'
           },
           runningMode: 'VIDEO',
-          numHands: 1
+          numHands: 2
         });
       }
 
       this.isModelLoading = false;
       return true;
     } catch (err) {
-      console.warn('MediaPipe online model initialization failed; using local fallback tracker.', err);
+      console.warn('MediaPipe HandLandmarker initialization failed; fallback tracker active.', err);
       this.isModelLoading = false;
       return false;
     }
   }
 
   /**
-   * Start webcam and hand tracking loop.
+   * Start webcam and dual-hand tracking loop.
    */
   public async start(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<{ success: boolean; error?: string }> {
     if (this.isRunning) return { success: true };
@@ -78,7 +108,6 @@ class HandTrackerService {
     this.canvasElement = canvas;
 
     try {
-      // 1. Request camera permission
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: 640 },
@@ -93,11 +122,10 @@ class HandTrackerService {
       await this.videoElement.play();
 
       this.isRunning = true;
+      this.lastFrameTimestamp = performance.now();
+      this.frameDeltas = [];
 
-      // 2. Initialize MediaPipe in parallel
       this.initModel().catch(() => {});
-
-      // 3. Start render/inference loop
       this.processLoop();
 
       return { success: true };
@@ -105,16 +133,16 @@ class HandTrackerService {
       this.isRunning = false;
       const errorMsg =
         err.name === 'NotAllowedError'
-          ? 'Webcam permission denied. Please enable camera access in your browser.'
+          ? 'Webcam permission denied. Please grant camera access to use hand tracking.'
           : err.name === 'NotFoundError'
           ? 'No webcam detected on this device.'
-          : 'Failed to access camera.';
+          : 'Unable to start camera stream.';
       return { success: false, error: errorMsg };
     }
   }
 
   /**
-   * Stop camera stream and inference loop.
+   * Stop camera stream and inference loop cleanly.
    */
   public stop(): void {
     this.isRunning = false;
@@ -142,80 +170,150 @@ class HandTrackerService {
   }
 
   /**
-   * Main frame loop. Local processing only — never uploads frames.
+   * Main dual-hand frame loop. Local processing only — never uploads frames.
    */
   private processLoop = () => {
     if (!this.isRunning) return;
 
-    if (this.videoElement && this.videoElement.readyState >= 2) {
-      let landmarks: HandLandmark[] | null = null;
+    // Real FPS measurement
+    const now = performance.now();
+    const delta = now - this.lastFrameTimestamp;
+    this.lastFrameTimestamp = now;
+    if (delta > 0) {
+      this.frameDeltas.push(1000 / delta);
+      if (this.frameDeltas.length > 10) this.frameDeltas.shift();
+      const sum = this.frameDeltas.reduce((a, b) => a + b, 0);
+      this.currentFps = Math.round(sum / this.frameDeltas.length);
+    }
 
-      // 1. Try MediaPipe HandLandmarker if ready
+    let leftHandState: SingleHandState = {
+      detected: false,
+      handedness: 'Left',
+      landmarks: [],
+      gesture: 'none',
+      confidence: 0,
+      isPinching: false,
+      pinchDistance: 1.0
+    };
+
+    let rightHandState: SingleHandState = {
+      detected: false,
+      handedness: 'Right',
+      landmarks: [],
+      gesture: 'none',
+      confidence: 0,
+      isPinching: false,
+      pinchDistance: 1.0
+    };
+
+    if (this.videoElement && this.videoElement.readyState >= 2) {
+      // 1. Try MediaPipe HandLandmarker for up to 2 hands
       if (this.handLandmarker && this.videoElement.currentTime !== this.lastVideoTime) {
         this.lastVideoTime = this.videoElement.currentTime;
         try {
           const results = this.handLandmarker.detectForVideo(this.videoElement, performance.now());
+
           if (results.landmarks && results.landmarks.length > 0) {
-            landmarks = results.landmarks[0].map(lm => ({ x: lm.x, y: lm.y, z: lm.z }));
+            results.landmarks.forEach((rawLms, idx) => {
+              const lms: HandLandmark[] = rawLms.map(lm => ({ x: lm.x, y: lm.y, z: lm.z }));
+              const handednessCategory = results.handedness?.[idx]?.[0];
+              const handednessLabel = handednessCategory?.categoryName === 'Left' ? 'Left' : 'Right';
+              const confidence = handednessCategory?.score || 0.85;
+
+              const classification = gestureClassifier.classify(lms, handednessLabel);
+
+              const state: SingleHandState = {
+                detected: true,
+                handedness: handednessLabel,
+                landmarks: lms,
+                gesture: classification.gesture,
+                confidence,
+                isPinching: classification.isPinching || false,
+                pinchDistance: classification.pinchDistance || 1.0,
+                cursorX: classification.cursorX,
+                cursorY: classification.cursorY
+              };
+
+              if (handednessLabel === 'Left') {
+                leftHandState = state;
+              } else {
+                rightHandState = state;
+              }
+            });
           }
-        } catch (e) {
-          // Ignore transient detection errors
-        }
+        } catch {}
       }
 
-      // 2. Fallback simulator if model not loaded or testing without hands
-      if (!landmarks && this.simulatedLandmarks) {
-        landmarks = this.simulatedLandmarks;
+      // 2. Simulated test landmarks override if active
+      if (this.simulatedLeft) {
+        const cls = gestureClassifier.classify(this.simulatedLeft, 'Left');
+        leftHandState = {
+          detected: true,
+          handedness: 'Left',
+          landmarks: this.simulatedLeft,
+          gesture: cls.gesture,
+          confidence: 0.95,
+          isPinching: cls.isPinching || false,
+          pinchDistance: cls.pinchDistance || 1.0,
+          cursorX: cls.cursorX,
+          cursorY: cls.cursorY
+        };
       }
 
-      // 3. Render landmarks onto mini HUD canvas
-      if (this.canvasElement && this.videoElement) {
-        this.drawHUD(landmarks);
+      if (this.simulatedRight) {
+        const cls = gestureClassifier.classify(this.simulatedRight, 'Right');
+        rightHandState = {
+          detected: true,
+          handedness: 'Right',
+          landmarks: this.simulatedRight,
+          gesture: cls.gesture,
+          confidence: 0.95,
+          isPinching: cls.isPinching || false,
+          pinchDistance: cls.pinchDistance || 1.0,
+          cursorX: cls.cursorX,
+          cursorY: cls.cursorY
+        };
       }
 
-      // 4. Classify gesture and update cursor
-      if (landmarks) {
-        const result = gestureClassifier.classify(landmarks);
-        if (result.cursorX !== undefined && result.cursorY !== undefined) {
-          airTouchCursor.update(result.cursorX, result.cursorY, result.isPinching);
-        }
-        this.notifyListeners(result);
-      } else {
-        this.notifyListeners({
-          gesture: 'none',
-          confidence: 0,
-          landmarks: [],
-          handedness: 'Right'
-        });
+      // 3. Render landmarks onto HUD canvas
+      if (this.canvasElement) {
+        this.drawDualHUD(leftHandState, rightHandState);
       }
+
+      // 4. Update Air-Touch cursor with primary pointer hand
+      const activePointerHand = rightHandState.detected ? rightHandState : leftHandState;
+      if (activePointerHand.detected && activePointerHand.cursorX !== undefined && activePointerHand.cursorY !== undefined) {
+        airTouchCursor.update(activePointerHand.cursorX, activePointerHand.cursorY, activePointerHand.isPinching);
+      }
+
+      // 5. Evaluate dual-hand command combination
+      const dualResult = dualHandCommandEngine.evaluate(leftHandState, rightHandState, this.currentFps);
+      this.listeners.forEach(fn => fn(dualResult));
     }
 
     this.animationFrameId = requestAnimationFrame(this.processLoop);
   };
 
   /**
-   * Draw hand skeleton on HUD canvas.
+   * Draw dual-hand skeletons and visual indicators on HUD canvas.
    */
-  private drawHUD(landmarks: HandLandmark[] | null): void {
-    if (!this.canvasElement || !this.videoElement) return;
+  private drawDualHUD(left: SingleHandState, right: SingleHandState): void {
+    if (!this.canvasElement) return;
     const ctx = this.canvasElement.getContext('2d');
     if (!ctx) return;
 
     const width = this.canvasElement.width;
     const height = this.canvasElement.height;
+
     ctx.clearRect(0, 0, width, height);
 
-    if (!landmarks || landmarks.length === 0) {
-      // Draw scan target guide
-      ctx.strokeStyle = 'rgba(79, 140, 255, 0.4)';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([4, 4]);
-      ctx.strokeRect(width * 0.2, height * 0.15, width * 0.6, height * 0.7);
-      ctx.setLineDash([]);
-      return;
+    // If skeleton-only mode, draw clean dark background
+    if (this.isSkeletonOnly) {
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, width, height);
     }
 
-    // Hand connections
+    // Hand bone connections (21 joints)
     const connections = [
       [0, 1], [1, 2], [2, 3], [3, 4],       // Thumb
       [0, 5], [5, 6], [6, 7], [7, 8],       // Index
@@ -225,96 +323,153 @@ class HandTrackerService {
       [0, 17]                               // Palm base
     ];
 
-    // Draw lines
-    ctx.strokeStyle = '#31C48D'; // Accessible green
-    ctx.lineWidth = 2.5;
-    for (const [startIdx, endIdx] of connections) {
-      const p1 = landmarks[startIdx];
-      const p2 = landmarks[endIdx];
-      if (p1 && p2) {
-        ctx.beginPath();
-        ctx.moveTo(p1.x * width, p1.y * height);
-        ctx.lineTo(p2.x * width, p2.y * height);
-        ctx.stroke();
+    const drawHand = (hand: SingleHandState, isLeft: boolean) => {
+      if (!hand.detected || hand.landmarks.length < 21) return;
+
+      const strokeColor = isLeft ? '#7771E8' : '#279B75'; // Lavender for Left, Mint for Right
+      const jointColor = isLeft ? '#EEEAFE' : '#DDF5E8';
+      const accentColor = isLeft ? '#A594F9' : '#31C48D';
+
+      // Draw bones
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 2.5;
+      for (const [s, e] of connections) {
+        const p1 = hand.landmarks[s];
+        const p2 = hand.landmarks[e];
+        if (p1 && p2) {
+          ctx.beginPath();
+          ctx.moveTo(p1.x * width, p1.y * height);
+          ctx.lineTo(p2.x * width, p2.y * height);
+          ctx.stroke();
+        }
       }
-    }
 
-    // Draw landmark joints
-    landmarks.forEach((lm, index) => {
+      // Draw joints
+      hand.landmarks.forEach((lm, index) => {
+        ctx.beginPath();
+        const r = index === 8 || index === 4 ? 5.5 : 3;
+        ctx.arc(lm.x * width, lm.y * height, r, 0, 2 * Math.PI);
+        ctx.fillStyle = index === 8 ? accentColor : index === 4 ? '#E4A34B' : jointColor;
+        ctx.fill();
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      });
+
+      // Label at wrist
+      const wrist = hand.landmarks[0];
+      if (wrist) {
+        const label = `${isLeft ? 'L' : 'R'}: ${hand.gesture.replace('_', ' ').toUpperCase()}`;
+        ctx.font = 'bold 10px Inter, system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.fillRect(wrist.x * width - 4, wrist.y * height - 16, ctx.measureText(label).width + 8, 14);
+        ctx.fillStyle = isLeft ? '#A594F9' : '#31C48D';
+        ctx.fillText(label, wrist.x * width, wrist.y * height - 5);
+      }
+    };
+
+    drawHand(left, true);
+    drawHand(right, false);
+
+    // Draw connecting guide line between wrists if both hands detected
+    if (left.detected && right.detected && left.landmarks[0] && right.landmarks[0]) {
+      const pL = left.landmarks[0];
+      const pR = right.landmarks[0];
       ctx.beginPath();
-      ctx.arc(lm.x * width, lm.y * height, index === 8 || index === 4 ? 5 : 3, 0, 2 * Math.PI);
-      ctx.fillStyle = index === 8 ? '#4F8CFF' : index === 4 ? '#F5B544' : '#F4F7FC';
-      ctx.fill();
-    });
-  }
-
-  private notifyListeners(result: GestureDetectionResult) {
-    this.listeners.forEach(fn => fn(result));
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(119, 113, 232, 0.4)';
+      ctx.lineWidth = 1.5;
+      ctx.moveTo(pL.x * width, pL.y * height);
+      ctx.lineTo(pR.x * width, pR.y * height);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
   }
 
   /**
-   * Test harness helper: inject synthetic landmarks so judges can test gestures without a webcam!
+   * Test harness helper: inject synthetic landmarks for testing dual-hand commands without webcam.
    */
-  public setTestGesture(gesture: 'open_palm' | 'closed_fist' | 'thumbs_up' | 'index_point' | 'pinch' | 'two_finger' | 'clear'): void {
-    if (gesture === 'clear') {
-      this.simulatedLandmarks = null;
+  public setDualTestGesture(scenario: TwoHandCommandId | 'clear') {
+    if (scenario === 'clear') {
+      this.simulatedLeft = null;
+      this.simulatedRight = null;
       return;
     }
 
-    // Base template coordinates
-    const base: HandLandmark[] = Array.from({ length: 21 }, (_, i) => ({
-      x: 0.5 + (i % 5 - 2) * 0.04,
-      y: 0.5 + Math.floor(i / 5) * 0.08,
-      z: 0
-    }));
+    const createHand = (centerX: number, centerY: number, gesture: string): HandLandmark[] => {
+      const base: HandLandmark[] = Array.from({ length: 21 }, (_, i) => ({
+        x: centerX + (i % 5 - 2) * 0.03,
+        y: centerY + Math.floor(i / 5) * 0.06,
+        z: 0
+      }));
+      base[0] = { x: centerX, y: centerY + 0.25, z: 0 }; // Wrist
 
-    // Wrist
-    base[0] = { x: 0.5, y: 0.85, z: 0 };
+      if (gesture === 'open_palm') {
+        base[4] = { x: centerX - 0.08, y: centerY + 0.05, z: 0 };
+        base[8] = { x: centerX - 0.04, y: centerY - 0.12, z: 0 };
+        base[12] = { x: centerX, y: centerY - 0.14, z: 0 };
+        base[16] = { x: centerX + 0.04, y: centerY - 0.10, z: 0 };
+        base[20] = { x: centerX + 0.08, y: centerY - 0.05, z: 0 };
+      } else if (gesture === 'closed_fist') {
+        base[4] = { x: centerX - 0.02, y: centerY + 0.12, z: 0 };
+        base[8] = { x: centerX - 0.03, y: centerY + 0.12, z: 0 };
+        base[12] = { x: centerX, y: centerY + 0.12, z: 0 };
+        base[16] = { x: centerX + 0.03, y: centerY + 0.12, z: 0 };
+        base[20] = { x: centerX + 0.05, y: centerY + 0.13, z: 0 };
+      } else if (gesture === 'pinch') {
+        base[4] = { x: centerX - 0.01, y: centerY - 0.02, z: 0 };
+        base[8] = { x: centerX + 0.01, y: centerY - 0.02, z: 0 };
+        base[12] = { x: centerX, y: centerY + 0.12, z: 0 };
+        base[16] = { x: centerX + 0.03, y: centerY + 0.12, z: 0 };
+        base[20] = { x: centerX + 0.05, y: centerY + 0.13, z: 0 };
+      } else if (gesture === 'index_point') {
+        base[4] = { x: centerX - 0.02, y: centerY + 0.12, z: 0 };
+        base[8] = { x: centerX, y: centerY - 0.14, z: 0 };
+        base[12] = { x: centerX, y: centerY + 0.12, z: 0 };
+        base[16] = { x: centerX + 0.03, y: centerY + 0.12, z: 0 };
+        base[20] = { x: centerX + 0.05, y: centerY + 0.13, z: 0 };
+      } else if (gesture === 'thumbs_up') {
+        base[4] = { x: centerX - 0.03, y: centerY - 0.14, z: 0 };
+        base[8] = { x: centerX - 0.02, y: centerY + 0.12, z: 0 };
+        base[12] = { x: centerX, y: centerY + 0.12, z: 0 };
+        base[16] = { x: centerX + 0.03, y: centerY + 0.12, z: 0 };
+        base[20] = { x: centerX + 0.05, y: centerY + 0.13, z: 0 };
+      }
 
-    if (gesture === 'open_palm') {
-      base[4] = { x: 0.25, y: 0.55, z: 0 };
-      base[8] = { x: 0.38, y: 0.30, z: 0 };
-      base[12] = { x: 0.50, y: 0.26, z: 0 };
-      base[16] = { x: 0.62, y: 0.32, z: 0 };
-      base[20] = { x: 0.74, y: 0.40, z: 0 };
-    } else if (gesture === 'closed_fist') {
-      base[4] = { x: 0.45, y: 0.65, z: 0 };
-      base[8] = { x: 0.42, y: 0.68, z: 0 };
-      base[12] = { x: 0.50, y: 0.68, z: 0 };
-      base[16] = { x: 0.58, y: 0.68, z: 0 };
-      base[20] = { x: 0.65, y: 0.70, z: 0 };
-    } else if (gesture === 'thumbs_up') {
-      base[4] = { x: 0.35, y: 0.25, z: 0 }; // Thumb pointing up high
-      base[8] = { x: 0.45, y: 0.65, z: 0 };
-      base[12] = { x: 0.50, y: 0.65, z: 0 };
-      base[16] = { x: 0.55, y: 0.65, z: 0 };
-      base[20] = { x: 0.60, y: 0.65, z: 0 };
-    } else if (gesture === 'index_point') {
-      base[4] = { x: 0.45, y: 0.65, z: 0 };
-      base[8] = { x: 0.45, y: 0.28, z: 0 }; // Index pointing straight
-      base[12] = { x: 0.50, y: 0.65, z: 0 };
-      base[16] = { x: 0.55, y: 0.65, z: 0 };
-      base[20] = { x: 0.60, y: 0.65, z: 0 };
-    } else if (gesture === 'two_finger') {
-      base[4] = { x: 0.45, y: 0.65, z: 0 };
-      base[8] = { x: 0.42, y: 0.28, z: 0 }; // Index up
-      base[12] = { x: 0.52, y: 0.28, z: 0 }; // Middle up
-      base[16] = { x: 0.55, y: 0.65, z: 0 };
-      base[20] = { x: 0.60, y: 0.65, z: 0 };
-    } else if (gesture === 'pinch') {
-      base[4] = { x: 0.46, y: 0.45, z: 0 }; // Thumb tip meets index tip
-      base[8] = { x: 0.48, y: 0.46, z: 0 };
-      base[12] = { x: 0.52, y: 0.65, z: 0 };
-      base[16] = { x: 0.58, y: 0.65, z: 0 };
-      base[20] = { x: 0.64, y: 0.65, z: 0 };
+      return base;
+    };
+
+    if (scenario === 'both_palms_open') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'open_palm');
+      this.simulatedRight = createHand(0.7, 0.45, 'open_palm');
+    } else if (scenario === 'both_fists_closed') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'closed_fist');
+      this.simulatedRight = createHand(0.7, 0.45, 'closed_fist');
+    } else if (scenario === 'left_pinch') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'pinch');
+      this.simulatedRight = createHand(0.7, 0.45, 'open_palm');
+    } else if (scenario === 'right_pinch') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'open_palm');
+      this.simulatedRight = createHand(0.7, 0.45, 'pinch');
+    } else if (scenario === 'left_point') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'index_point');
+      this.simulatedRight = createHand(0.7, 0.45, 'closed_fist');
+    } else if (scenario === 'right_point') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'closed_fist');
+      this.simulatedRight = createHand(0.7, 0.45, 'index_point');
+    } else if (scenario === 'left_thumbs_up') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'thumbs_up');
+      this.simulatedRight = createHand(0.7, 0.45, 'closed_fist');
+    } else if (scenario === 'right_thumbs_up') {
+      this.simulatedLeft = createHand(0.3, 0.45, 'closed_fist');
+      this.simulatedRight = createHand(0.7, 0.45, 'thumbs_up');
+    } else if (scenario === 'hands_moving_apart') {
+      this.simulatedLeft = createHand(0.2, 0.45, 'open_palm');
+      this.simulatedRight = createHand(0.8, 0.45, 'open_palm');
+    } else if (scenario === 'hands_moving_together') {
+      this.simulatedLeft = createHand(0.42, 0.45, 'open_palm');
+      this.simulatedRight = createHand(0.58, 0.45, 'open_palm');
     }
-
-    this.simulatedLandmarks = base;
-    const res = gestureClassifier.classify(base);
-    if (res.cursorX !== undefined && res.cursorY !== undefined) {
-      airTouchCursor.update(res.cursorX, res.cursorY, res.isPinching);
-    }
-    this.notifyListeners(res);
   }
 
   public getIsRunning(): boolean {
